@@ -200,7 +200,7 @@ def run(check_path: str, cubin_path: str, settings_path: str) -> dict:
     for k, v in arrays.items():
         drv.put(ptrs[k], v)
     for part in chk.parts:
-        r = {"kernel": part.kernel, "note": part.note}
+        r = {"kernel": part.kernel, "note": part.note, "tensor": part.tensor}
         out["parts"].append(r)
         f = drv.function(mod, part.kernel)
         if f is None:
