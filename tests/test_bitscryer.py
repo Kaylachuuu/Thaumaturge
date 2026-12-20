@@ -339,6 +339,34 @@ def test_projects() -> None:
         check(ws[0].source.read_text() == "mine", "her lesson file never written over")
 
 
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+
+
+def test_examples() -> None:
+    """examples/bf16-on-volta: its check's own reference numbers, and the CPU model of its kernels."""
+    import runpy
+    c = spec.load(EXAMPLES / "bf16-on-volta" / "check.py")
+    g = runpy.run_path(str(EXAMPLES / "bf16-on-volta" / "check.py"))
+    x = np.array([1.0, -3.0, 65536.0, 2.0 ** -100, 0.0, 2.0 ** 100, 1.5 * 2 ** 120], np.float32)
+    check(np.array_equal(g["from_bf16"](g["to_bf16"](x)), x), "bf16 bits there and back for numbers bf16 holds")
+    check(g["from_bf16"](g["to_bf16"](np.float32(1 + 2 ** -8)))[()] == 1.0, "bf16 rounds ties to even")
+    bits = g["to_bf16"](np.array([[3.0, -40000.0, np.inf], [1e-30, 0.0, np.nan]], np.float32))
+    s = g["shifts"](bits, 1)
+    # row 0: largest finite 40000 = 2^15.3 -> moved by 15 - 14 = 1; row 1: 1e-30 = 2^-99.7 -> -100 - 14
+    check(list(s) == [1, -114], f"shifts: largest finite number lands in [2^14, 2^15) ({list(s)})")
+    check([p.kernel for p in c.parts][:3] == ["mm_fp16", "mm_bf16_wide", "mm_bf16_scaled"], "its parts")
+    acc = runpy.run_path(str(EXAMPLES / "bf16-on-volta" / "accuracy.py"))
+    rng = np.random.default_rng(3)
+    cs = acc["cases"](rng, 512, 128, 512)    # big enough that the drift is slow, as in check.py
+    a, b = cs["drifting 2^-46..2^46 (check.py's, signed)"]
+    exact = a @ b
+    res = acc["ways"](a, b)
+    for name in ("fp32 widened", "fp16, by piece", "fp16, by row/col"):
+        med, worst, bad = acc["score"](res[name], a, b, exact)
+        check(worst < 1e-5 and bad == 0, f"model: {name} right on drifting numbers ({worst:.1e})")
+    check(acc["score"](res["fp16 as is"], a, b, exact)[2] > 0.5, "model: plain fp16 fails on them")
+
+
 INFO = {"name": "NVIDIA T1000 8GB", "sms": 14, "clock_khz": 1395000, "max_threads_sm": 1024, "regs_sm": 65536,
         "shared_sm": 65536, "max_blocks_sm": 16, "max_threads_block": 1024, "peak_bw": 160e9, "peak_fp32": 2.5e12,
         "peak_tensor": 0}
@@ -502,7 +530,7 @@ def test_build() -> None:
         return
     have_nvcc = (build.cuda_home() / "bin" / "nvcc").exists() if build.cuda_home() else bool(shutil.which("nvcc"))
     srcs = sorted(p for p in (lessons.HERE / "answers").iterdir() if p.suffix in (".cu", ".ptx")) + sorted(lessons.LESSONS.glob("*/starter.*")) + \
-        [lessons.TEMPLATE / "kernel.cu"]
+        [lessons.TEMPLATE / "kernel.cu"] + sorted(EXAMPLES.glob("*/kernel.cu"))
     for f in srcs:
         if f.suffix == ".cu" and not have_nvcc:
             continue
@@ -524,6 +552,7 @@ if __name__ == "__main__":
     test_reading()
     test_lessons()
     test_projects()
+    test_examples()
     test_picture()
     test_screen()
     test_editor()

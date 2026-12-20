@@ -739,6 +739,46 @@ def loop(stdscr, app: App) -> None:
             return
 
 
+def run_lines(app, detail: bool = False) -> str:
+    """What one run gave, as indented lines of text: each part's kernel, right or wrong, time and speed."""
+    line = ""
+    for p in (app.result or {}).get("parts", []):
+        bits = [p.get("kernel", "?"), p.get("status", "?")]
+        if "ms_median" in p:
+            bits.append(fmt_ms(p["ms_median"]))
+        if detail and p.get("gflops"):
+            bits.append(f"{p['gflops'] / 1000:.2f} TFLOPS")
+        if detail and p.get("gbs") and not p.get("gflops"):
+            bits.append(f"{p['gbs']:.0f} GB/s")
+        if p.get("of_bw"):
+            bits.append(f"{p['of_bw']:.0%} of bandwidth")
+        if p.get("of_flops"):
+            kind = ("tensor-core " if p.get("tensor") else "fp32 ") if detail else ""
+            bits.append(f"{p['of_flops']:.0%} of {kind}flops")
+        if detail:
+            for name, o in (p.get("outputs") or {}).items():
+                bits.append(f"[{name}: {o.get('bad', 0)} of {o.get('n', 0)} off, largest gap {o.get('max_diff', 0):.3g}]")
+            bits.append(f"({p.get('registers', '?')} registers)")
+        line += "\n    " + " ".join(bits)
+        if detail and p.get("note"):
+            line += "\n        " + p["note"]
+    if app.built and not app.built.ok:
+        for n, msg in app.built.errors[:4] or [(0, (app.built.log.strip().splitlines() or ["?"])[-1])]:
+            line += "\n    " + (f"line {n}: " if n else "") + msg[:300]
+    if (app.result or {}).get("error"):
+        line += "\n    " + app.result["error"]
+    return line
+
+
+def report(work, card_pick: str | None) -> int:
+    """A project built and run once, its numbers printed as text: for keeping, or for pasting somewhere."""
+    app = App(work, card_pick=card_pick)
+    print(f"Card: {app.card.short() + ' (' + app.sm + ')' if app.card else 'none free; building only'}")
+    app.cycle()
+    print(f"{work.title}: {app.status}" + run_lines(app, detail=True), flush=True)
+    return 0 if app.status == "right" else 1
+
+
 def selftest(card_pick: str | None) -> int:
     """Every lesson's answer (bitscryer/answers/) built and run on the card, in a folder of its own: does it work?"""
     app = App(work=None, progress=lessonlib.Progress(Path(tempfile.mkdtemp()) / "p.json"), card_pick=card_pick)
@@ -752,22 +792,7 @@ def selftest(card_pick: str | None) -> int:
         app.work = work
         app.result = None
         app.cycle()
-        line = f"{w.key:<22} {app.status}"
-        for p in (app.result or {}).get("parts", []):
-            bits = [p.get("kernel", "?"), p.get("status", "?")]
-            if "ms_median" in p:
-                bits.append(fmt_ms(p["ms_median"]))
-            if p.get("of_bw"):
-                bits.append(f"{p['of_bw']:.0%} of bandwidth")
-            if p.get("of_flops"):
-                bits.append(f"{p['of_flops']:.0%} of flops")
-            line += "\n    " + " ".join(bits)
-        if app.built and not app.built.ok:
-            for n, msg in app.built.errors[:4] or [(0, (app.built.log.strip().splitlines() or ["?"])[-1])]:
-                line += "\n    " + (f"line {n}: " if n else "") + msg[:300]
-        if (app.result or {}).get("error"):
-            line += "\n    " + app.result["error"]
-        print(line, flush=True)
+        print(f"{w.key:<22} {app.status}" + run_lines(app), flush=True)
         if app.result and app.result.get("parts"):
             ran += 1
         if app.status != "right" and not (app.status.startswith("built") and "tensor" in app.status):
@@ -787,6 +812,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--once", action="store_true", help="draw one screen as text and stop")
     ap.add_argument("--size", default="140x45", help="--once's screen size, COLSxROWS")
     ap.add_argument("--selftest", action="store_true", help="every lesson's answer, built and run")
+    ap.add_argument("--report", action="store_true", help="build and run the project once, print its numbers, stop")
     ap.add_argument("--no-tmux", action="store_true")
     a = ap.parse_args(argv)
     if os.geteuid() == 0 and not os.environ.get("BITSCRYER_AS_ROOT"):
@@ -805,6 +831,10 @@ def main(argv: list[str]) -> int:
         time.sleep(1)
     elif a.what:
         work = lessonlib.project(Path(a.what[0]))
+    if a.report:
+        if not work:
+            ap.error("--report needs a project folder")
+        return report(work, a.card)
     app = App(work, card_pick=a.card)
     if a.once:
         cols, rows = (int(v) for v in a.size.split("x"))

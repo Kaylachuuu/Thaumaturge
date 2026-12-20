@@ -17,6 +17,7 @@ bitscryer                        the lessons (it opens the one you were on)
 bitscryer ~/kernels/mine         a project of your own: a folder with a .cu or .ptx file (and check.py, if any)
 bitscryer new ~/kernels/mine     start a project: a kernel and a check.py to change
 bitscryer --selftest             every lesson's answer built and run on the card: does BitScryer work here?
+bitscryer --report ~/kernels/mine   build and run a project once and print its numbers (no screen)
 ```
 
 Ctrl-S saves, builds and runs. F1 opens the lesson, F2 gives a hint (only when you ask), F3 draws the blocks and
@@ -47,6 +48,12 @@ By default BitScryer uses any card no other program has open. On a machine whose
 the ones to leave alone in `/etc/thaumaturge/bitscryer.json`: cards never to use, and cards lent out at times (busy
 while a lock file is held or a service is running). See [examples/bitscryer.json](examples/bitscryer.json) and
 `thaumaturge/bitscryer/settings.py`. The same file can say where CUDA is and which CPU cores builds may use.
+
+### Examples
+
+[examples/bf16-on-volta](examples/bf16-on-volta/README.md): bf16 matrices multiplied on a V100, which has no bf16,
+four ways, each checked against the exact answer and timed. `bitscryer --report FOLDER` runs a project once and
+prints its numbers.
 
 ### Tests
 
