@@ -4,12 +4,18 @@
     artificer FOLDER              a model of your own: a folder with a .stack file and a blocks/ folder
     artificer new FOLDER          start a model, from tiny-story's stack and blocks
     artificer --check FOLDER      check a model and print what it found
+    artificer train [FOLDER]      train it on a card (as t does on the stack), in a program of its own
+    artificer runs [FOLDER]       its training runs, and where each one is
+    artificer data tinystories    the text to learn from, turned into word numbers once (data.py)
 
 On the right, the stack: the model's blocks, top to bottom, with the shape each gives and its weights. On the left,
 the code of the block you open (Enter), in the same editor as BitScryer's. Ctrl-S saves it and checks the model.
 
 A check builds the model on the CPU and sends a few words through it (thaumaturge/artificer/check.py), in a program
-of its own with a time limit, so a block's mistake never takes the screen down. Nothing here uses a card yet.
+of its own with a time limit, so a block's mistake never takes the screen down.
+
+t trains the model on a card (train.py), in a program of its own that goes on when the screen closes; w shows the
+run as it learns (runview.py): the loss, the stories it writes, and every block's numbers.
 """
 
 from __future__ import annotations
@@ -28,8 +34,10 @@ from pathlib import Path
 
 from ..common.editor import Editor
 from ..common.screen import COL, CursesCanvas, TextCanvas, box, config_dir, into_tmux, keyed, load_colours, width
+from . import runs as R
 from . import stack as S
 from .check import LIBRARY, count, key, size, where
+from .runview import ABOUT, RunView
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -144,22 +152,30 @@ The stack (on the right)
   g            put it inside a shortcut (add)       r   repeat it (on a repeat: how many times)
   x            take a group away, keeping what's inside              =   this block's settings (heads=8)
   s            check the model now       z          undo            e   the stack file itself, as text
-  ?            this                      q          quit
+  t            train it on a card        w          watch the run as it learns
+  ?            this                      q          quit (a run goes on training)
 
 The code (on the left)
   Ctrl-S saves and checks. Esc goes back to the stack. Ctrl-Z/Y undo/redo, Ctrl-F find, Ctrl-G go to a line,
   Ctrl-C/X/V copy, cut, paste, Ctrl-K delete the line, Ctrl-D duplicate it.
 
-F1 this, F2 check, F5 the stack file, F6 code or stack, F10 or Ctrl-Q quit. Where F-keys don't come through,
-Esc then the letter does the same (Esc then s checks).
+Training (t, then w to watch it)
+  It trains on a card BitScryer's rules allow, in fp16, from the text named by `data = ...` at the top of the
+  stack (`artificer data tinystories` makes it, once). Settings at the top of the stack, else these: steps 2000,
+  lr 6e-4, warmup 100, batch 8, micro (fewer at once, less card memory, same result) = batch, check_every 250,
+  watch_every 25. It goes on when the screen closes; t again on a stopped run carries on from where it was.
+  On the run: p pause / go on, x stop, k save now, ? what the numbers mean, Esc back.
 
-A check runs on the CPU only: nothing in Artificer uses a card yet. The numbers it gives are for fp16 on a card;
-"to train" is rough (weights, Adam and the rest at about 16 bytes a weight, plus what each block keeps)."""
+F1 this, F2 check, F5 the stack file, F6 code or stack, F7 the run, F10 or Ctrl-Q quit. Where F-keys don't come
+through, Esc then the letter does the same (Esc then s checks).
+
+A check runs on the CPU only. The numbers it gives are for fp16 on a card; "to train" is rough (weights, Adam and
+the rest at about 16 bytes a weight, plus what each block keeps)."""
 
 
 class App:
     COMMANDS = {curses.KEY_F1: "?", curses.KEY_F2: "s", curses.KEY_F5: "e", curses.KEY_F6: "\t",
-                curses.KEY_F10: "q"}
+                curses.KEY_F7: "w", curses.KEY_F10: "q"}
 
     def __init__(self, folder: Path, check_now: bool = True):
         self.folder = Path(folder).expanduser().resolve()
@@ -181,6 +197,8 @@ class App:
         self.prompt: tuple[str, str] | None = None     # (what's asked, the answer so far)
         self.message = ""
         self.cursor_at = None
+        self.view = "build"                            # or "run": the training run, full screen
+        self.runview: RunView | None = None
         rows = self.rows()
         if rows:
             first = next((i for i, (_, _, nd) in enumerate(rows) if nd.kind == "block"), 0)
@@ -305,6 +323,8 @@ class App:
             return self.key_prompt(k)
         if self.overlay:
             return self.key_overlay(k)
+        if self.view == "run":
+            return self.key_run(k, alt)
         cmd = self.COMMANDS.get(k)
         if cmd == "\t":
             self.focus = "stack" if self.focus == "code" else "code"
@@ -393,12 +413,100 @@ class App:
             self.open_file(self.stack_path)
         elif k == "?":
             self.overlay, self.ov_scroll = "help", 0
+        elif k == "t":
+            self.ask_train()
+        elif k == "w":
+            self.show_run()
+        return True
+
+    # -- training
+
+    def show_run(self, run: Path | None = None) -> None:
+        self.runview = RunView(self.folder, run)
+        self.runview.refresh(force=True)
+        self.view = "run"
+        if self.editor.dirty:
+            self.editor.save()
+            self.after_save()
+
+    def ask_train(self) -> None:
+        going = R.live_run(self.folder)
+        if going:
+            self.show_run(going["path"])
+            self.message = f"{going['name']} is training already."
+            return
+        if self.checking:
+            self.message = "Wait for the check to finish (it's checking the model now)."
+            return
+        if not (self.result or {}).get("ok"):
+            self.message = "The model doesn't check out yet: fix what the check found first (s checks again)."
+            return
+        last = next((r for r in reversed(R.all_runs(self.folder))
+                     if r["status"] in ("stopped", "gone", "failed") and (r["path"] / "last.pt").exists()), None)
+        steps = self.st.settings.get("steps", 2000)
+        if last:
+            self.prompt = (f"carry on {last['name']} from step {last.get('step', '?')}? y, or n for a new run", "")
+        else:
+            self.prompt = ("train on a card: how many steps (Enter for the stack's)", str(steps))
+
+    def need_bytes(self) -> float:
+        t = (self.result or {}).get("totals") or {}
+        if not t:
+            return 0
+        weights = t["weights"] * 16
+        act = max(0, t["train_bytes"] - weights)
+        batch = int(self.st.settings.get("batch", t.get("train_batch", 8)) or 8)
+        micro = int(self.st.settings.get("micro", batch) or batch)
+        micro = micro if 0 < micro <= batch else batch
+        return weights + act * micro / max(1, batch)
+
+    def train(self, run_name: str | None = None, steps: int | None = None) -> None:
+        stack_steps = int(self.st.settings.get("steps", 2000))
+        run, said = R.start(self.folder, run_name, steps if steps and steps != stack_steps else None,
+                            self.st.settings.get("card"), self.need_bytes())
+        self.message = said
+        if run is not None:
+            self.show_run(run)
+            self.message = said
+
+    def key_run(self, k, alt: bool) -> bool:
+        rv = self.runview
+        if k in ("\x1b", "w", curses.KEY_F7) and not alt:
+            self.view = "build"
+            return True
+        if k in ("q", curses.KEY_F10):
+            return self.quit()
+        if k in ("?", curses.KEY_F1):
+            self.overlay, self.ov_scroll = "about-run", 0
+            return True
+        if k == "x":
+            self.prompt = ("stop the run? it saves first. y or n", "")
+            return True
+        if k == "t":
+            self.ask_train()
+            return True
+        said = rv.key(k) if rv else None
+        if said:
+            self.message = said
         return True
 
     def key_prompt(self, k) -> bool:
         ask, ans = self.prompt
         if k == "\x1b":
             self.prompt = None
+            return True
+        if ask.startswith("stop the run"):
+            self.prompt = None
+            if k in ("y", "Y") and self.runview:
+                self.message = self.runview.stop()
+            return True
+        if ask.startswith("carry on "):
+            self.prompt = None
+            if k in ("y", "Y"):
+                self.train(ask.split()[2])
+            elif k in ("n", "N"):
+                self.prompt = ("train on a card: how many steps (Enter for the stack's)",
+                               str(self.st.settings.get("steps", 2000)))
             return True
         if ask.endswith("y or n"):
             self.prompt = None
@@ -416,6 +524,15 @@ class App:
             return True
         self.prompt = None
         p, nd = self.selected()
+        if ask.startswith("train on a card"):
+            try:
+                n = int(ans)
+                assert n >= 1
+            except (ValueError, AssertionError):
+                self.message = "A whole number of steps, 1 or more."
+                return True
+            self.train(steps=n)
+            return True
         if ask.startswith("new block"):
             self.new_block(ans.strip())
         elif ask.startswith("repeat it"):
@@ -453,10 +570,10 @@ class App:
         self.message = f"blocks/{f.name}: change it, Ctrl-S to check."
 
     def key_overlay(self, k) -> bool:
-        if k in ("\x1b", "q") or (self.overlay == "help" and k in ("?", curses.KEY_F1)):
+        if k in ("\x1b", "q") or (self.overlay in ("help", "about-run") and k in ("?", curses.KEY_F1)):
             self.overlay = None
             return True
-        if self.overlay == "help":
+        if self.overlay in ("help", "about-run"):
             if k in (curses.KEY_DOWN, "j"):
                 self.ov_scroll += 1
             elif k in (curses.KEY_UP, "k"):
@@ -500,9 +617,17 @@ class App:
             n = len(res.get("problems", []))
             st, colour = f"✗ {n} problem{'s' if n != 1 else ''}", COL["bad"]
         cv.put(0, max(len(title) + 2, w - len(st) - 1), st, colour)
+        if self.runview:
+            self.runview.refresh()
+        going = self.runview.state if self.runview else {}
+        if self.view != "run" and going.get("status") in R.LIVE:
+            tag = f"training {self.runview.run.name}: step {going.get('step', 0)}/{going.get('steps', '?')} (w) "
+            cv.put(0, max(len(title) + len(self.folder.name) + 6, w - len(st) - len(tag) - 3), tag, COL["mem"])
         top, bottom = 1, h - 1
         lw = max(40, min(w // 2, 100)) if w >= 90 else w
-        if w >= 90:
+        if self.view == "run" and self.runview:
+            self.runview.draw(cv, top, 0, bottom - top, w)
+        elif w >= 90:
             self.draw_code(cv, top, 0, bottom - top, lw)
             self.draw_stack(cv, top, lw, bottom - top, w - lw)
         elif self.focus == "code":
@@ -515,16 +640,20 @@ class App:
             cv.put(h - 1, 0, (" " + line + "   (Enter, Esc)")[:w].ljust(w), COL["key"])
             self.cursor_at = (h - 1, min(w - 1, len(line) + 1))
         else:
-            if self.focus == "code":
+            if self.view == "run" and self.runview:
+                keys = self.runview.keys_line()
+            elif self.focus == "code":
                 keys = "‹^S› save+check  ‹Esc› back to the stack  ‹F2› check  ‹F5› stack file  ‹F1› help  ‹^Q› quit"
             else:
                 keys = ("‹Enter› code  ‹a›dd ‹n›ew ‹d›elete ‹c›opy  ‹[ ]› move  ‹g› shortcut  ‹r›epeat  ‹x› ungroup  "
-                        "‹=› settings  ‹s› check  ‹z› undo  ‹?› help  ‹q›uit")
+                        "‹=› settings  ‹s› check  ‹t›rain ‹w›atch  ‹z› undo  ‹?› help  ‹q›uit")
             keyed(cv, h - 1, 1, self.message or keys, COL["warn"] if self.message else COL["muted"], width=w - 2)
         if self.overlay == "add":
             self.draw_add(cv)
         elif self.overlay == "help":
             self.draw_help(cv)
+        elif self.overlay == "about-run":
+            self.draw_help(cv, ABOUT, "the run's numbers")
 
     def draw_code(self, cv, y, x, h, w) -> None:
         ed = self.editor
@@ -648,11 +777,11 @@ class App:
         if not self.choices:
             cv.put(y + 2, x + 2, "No blocks found: n makes one.", COL["muted"])
 
-    def draw_help(self, cv) -> None:
+    def draw_help(self, cv, text: str = HELP, title: str = "Artificer") -> None:
         h, w = cv.h, cv.w
         bw = min(w - 2, 118)
         lines = []
-        for para in HELP.split("\n"):
+        for para in text.split("\n"):
             while len(para) > bw - 4:
                 cut = para.rfind(" ", 0, bw - 4)
                 cut = cut if cut > 0 else bw - 4
@@ -663,7 +792,7 @@ class App:
         y, x = (h - bh) // 2, (w - bw) // 2
         for i in range(bh):
             cv.put(y + i, x, " " * bw)
-        box(cv, y, x, bh, bw, "Artificer  ‹Esc› back")
+        box(cv, y, x, bh, bw, f"{title}  ‹Esc› back")
         self.ov_scroll = max(0, min(self.ov_scroll, len(lines) - (bh - 2)))
         for i, line in enumerate(lines[self.ov_scroll:self.ov_scroll + bh - 2]):
             cv.put(y + 1 + i, x + 2, line, COL["text"])
@@ -729,7 +858,58 @@ def last_model() -> Path | None:
         return None
 
 
+def train_command(argv: list[str]) -> int:
+    """artificer train [FOLDER] [--steps N] [--card GPU] [--run NAME]: started as the screen's t starts it."""
+    import argparse
+    ap = argparse.ArgumentParser(prog="artificer train", description="Train a model on a card, in a program of its "
+                                 "own; `artificer` (w) or `artificer runs` shows how it goes.")
+    ap.add_argument("folder", nargs="?", help="the model's folder (default: the one open last)")
+    ap.add_argument("--steps", type=int)
+    ap.add_argument("--card", help="a card's number or UUID (still only one BitScryer's rules allow)")
+    ap.add_argument("--run", help="carry on this run (runs/NAME) instead of starting a new one")
+    a = ap.parse_args(argv)
+    folder = Path(a.folder).expanduser().resolve() if a.folder else last_model()
+    if folder is None or not folder.is_dir():
+        ap.error("which model? artificer train FOLDER")
+    res = run_check(folder)
+    if not res["ok"]:
+        from .check import report
+        print(report(res))
+        return 1
+    st = S.parse(where(folder)[0].read_text())
+    app = App.__new__(App)                       # for need_bytes only: no screen
+    app.result, app.st = res, st
+    run, said = R.start(folder, a.run, a.steps, a.card or st.settings.get("card"), App.need_bytes(app))
+    print(said)
+    if run is not None:
+        print(f"It goes on without you: `artificer {folder}` then w watches it, `artificer runs {folder}` lists runs.")
+    return 0 if run is not None else 1
+
+
+def runs_command(argv: list[str]) -> int:
+    folder = Path(argv[0]).expanduser().resolve() if argv else last_model()
+    if folder is None:
+        print("which model? artificer runs FOLDER", file=sys.stderr)
+        return 2
+    every = R.all_runs(folder)
+    if not every:
+        print(f"{folder.name}: no runs yet (t on the stack, or artificer train, starts one)")
+    for r in every:
+        print(R.summary(r))
+    return 0
+
+
 def main(argv: list[str]) -> int:
+    if os.geteuid() == 0 and not os.environ.get("ARTIFICER_AS_ROOT"):
+        print("artificer: run it as yourself, not with sudo (it needs nothing of root's)", file=sys.stderr)
+        return 2
+    if argv[:1] == ["train"]:
+        return train_command(argv[1:])
+    if argv[:1] == ["runs"]:
+        return runs_command(argv[1:])
+    if argv[:1] == ["data"]:
+        from .data import main as data_main
+        return data_main(argv[1:])
     import argparse
     ap = argparse.ArgumentParser(prog="artificer", description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("what", nargs="*", help="a model's folder; or: new FOLDER")

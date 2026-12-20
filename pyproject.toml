@@ -19,7 +19,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-artificer = ["torch"]
+artificer = ["torch", "tokenizers==0.22.2"]
 
 [project.scripts]
 bitscryer = "thaumaturge.bitscryer.screen:console"

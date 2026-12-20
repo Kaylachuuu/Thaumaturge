@@ -107,20 +107,68 @@ Adam's two averages, plus what each block keeps for the backward pass at the sta
 The starter, tiny-story, is the same model as the small test model it was taken from: built from these blocks, with
 the same weights, it gives exactly the same answers.
 
+## Training
+
+```
+artificer data tinystories      once: download TinyStories (about 2.2 GB) and turn it into word numbers
+artificer data FILE.txt NAME    or your own text, stories separated by <|endoftext|> lines
+```
+
+Then `t` on the stack (or `artificer train FOLDER`) trains the model on a card, and `w` (F7) watches it. The
+training is a program of its own (`thaumaturge/artificer/train.py`): closing the screen or losing the connection
+doesn't stop it, and `artificer` then `w` finds it again.
+
+```
+ Artificer · tiny-story                                       training run-1: step 840/2000 (w)  ✓ fits · 123.6M
+╭─ training · run-1 ────────────────────────────────────────────────────────────────────────────────────────────╮
+│  running · step 840 of 2000 ████████████████░░░░░░░░░░░░░░░░░░░░░░░░  41,200 words/s  1 min 55 s left       │
+│  Tesla V100-PCIE-16GB · 5.1 GiB in use                                                                       │
+│ the loss  now 2.214  checked 2.301 (best 2.301)            every block, at step 825                          │
+│ 10.84 █▅▃●▂▂▁                                                      size  change   room   learn    step  bad │
+│       ████▆▅▄▃▃●▂▂▂▁▁▁▁                         embed             0.031       –   ×2e5   0.004 1.1e-03  ·   │
+│  2.21 ████████████████●▆▅▅▄▄▄▄▃▃▃                1 norm              1.000    32.0   ×4e3 2.1e-03 1.0e-03  ·   │
+│ its story at step 750                           1 attention         0.410   0.410   ×1e4   0.050 1.4e-03  ·   │
+│  Once upon a time, there was a little girl      1 norm              1.000     2.4   ×4e3 1.8e-03 1.0e-03  ·   │
+│  named Lily. She liked to play in the park...   1 feed-forward      0.702   0.702   ×6e3   0.061 1.6e-03  ·   │
+```
+(the numbers above are made up, to show the layout)
+
+- **Which card**: one BitScryer's rules allow (`/etc/thaumaturge/bitscryer.json`: never a card kept for other
+  work, a lent card only while it's free), and none another program has open; tensor cores first, then the most
+  free memory, and only one with room for the model. `card = 1` at the top of the stack asks for one. Every
+  twenty seconds it reads the rules again, and if its card is wanted back, it saves and stops.
+- **fp16**, with fp32 master weights and a loss scale: the V100 has no bf16.
+- **Settings**, at the top of the stack, else these: `steps 2000`, `lr 6e-4` (the most it learns at once: it
+  climbs to it over `warmup 100` steps, then eases down to a tenth), `batch 8` stories of `context` words a step,
+  `micro` (how many go through at once: fewer use less card memory and give the same result) = batch,
+  `check_every 250`, `watch_every 25`, `data tinystories`, `weight_decay 0.1`, `seed 0`.
+- **Checks**: every `check_every` steps, the loss on text it never learns from, and a story it writes on from
+  "Once upon a time".
+- **Every block, each copy**: size, change (how much it adds to the row, inside a shortcut), room (how far from
+  fp16's ceiling), learn (gradients against weights), step (how much Adam moved its weights), bad (inf or NaN).
+  `?` on the run says more.
+- **Keys** on the run: `p` pause (it keeps the card) or go on, `x` stop (it saves first), `k` save now, `Esc` back.
+  `t` on a stopped run carries on from where it was.
+
+A run keeps everything in the model's `runs/NAME/`: the stack and blocks as they were when it began (so changing
+the model while it trains changes nothing for that run), `last.pt` to carry on from, `best.pt` (the weights with
+the lowest checked loss), and the logs the screen reads. `artificer runs FOLDER` lists them.
+
 ## Keys
 
 On the stack: ↑ ↓ choose, Enter opens a block's code, `a` add (after the chosen block; into a group at its top),
 `n` new block, `d` remove, `c` copy, Shift-↑ ↓ or `[` `]` move (stepping into and out of groups), `g` put inside a
 shortcut, `r` repeat (on a repeat: how many times), `x` take a group away keeping what's inside, `=` a block's own
-settings, `s` check, `z` undo, `e` the stack file as text, `?` help, `q` quit.
+settings, `s` check, `t` train, `w` watch the run, `z` undo, `e` the stack file as text, `?` help, `q` quit (a run
+goes on training).
 
 In the code: the editor's keys (as BitScryer's); Ctrl-S saves and checks; Esc goes back to the stack.
 
-F1 help, F2 check, F5 the stack file, F6 code or stack, F10 or Ctrl-Q quit; Esc then a letter does what the letter
+F1 help, F2 check, F5 the stack file, F6 code or stack, F7 the run, F10 or Ctrl-Q quit; Esc then a letter does what the letter
 does on the stack.
 
 ## What comes next
 
 1. **Shape** (built): blocks, the stack file, the check, the screen.
-2. **Train.** Run a stack on a card, with a live view of each layer.
+2. **Train** (built): a stack on a card, with a live view of every block.
 3. **Own kernels.** A block whose inside is a kernel written in BitScryer.
