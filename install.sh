@@ -18,6 +18,8 @@ if [ ! -x "$VENV/bin/python" ]; then
     python3 -m venv "$VENV"
 fi
 "$VENV/bin/python" -m pip install --quiet --upgrade numpy
+# Artificer's text to learn from is cut into words by GPT-2's tokenizer, read with this (1.0 changed how it's used)
+"$VENV/bin/python" -m pip install --quiet "tokenizers==0.22.2"
 if [ "$TORCH" != "none" ]; then
     "$VENV/bin/python" -m pip install --quiet "$TORCH" --index-url "$TORCH_INDEX" \
         --extra-index-url https://pypi.org/simple
