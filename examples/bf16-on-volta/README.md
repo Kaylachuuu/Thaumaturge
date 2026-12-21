@@ -66,10 +66,23 @@ answers that came out inf, NaN, or more than 1% off.
 
 ## Speed
 
-Not measured yet: this needs the card. `bitscryer --report` gives each kernel's time, TFLOPS and share of the
-card's top speed on 2048 x 2048 x 2048. What to expect: `mm_bf16_rowcol` close to `mm_fp16` (one conversion per
-number read, and one move per answer); `mm_bf16_scaled` a little slower (a second fragment and a move per piece);
-`mm_bf16_wide` far slower.
+First run, 2026-12-20, on a V100-PCIE-16GB, 2048 x 2048 x 2048 (`bitscryer --report`); every answer right:
+
+| Kernel | Time | TFLOPS | Against fp16 |
+|---|---|---|---|
+| `mm_fp16` (yardstick) | 0.627 ms | 27.4 | 1.00 |
+| `mm_bf16_rowcol` | 0.752 ms | 22.9 | 0.83 |
+| ... plus `shifts_rows` for the activations | +0.024 ms | | 0.81 |
+| `mm_bf16_scaled` (by piece) | 0.891 ms | 19.3 | 0.70 |
+| `mm_bf16_wide` (fp32 cores) | 1.623 ms | 10.6 | 0.39 |
+
+`shifts_cols` took 0.109 ms, once per weight matrix. ("largest gap" in the report is in absolute numbers, and these
+answers reach 2^100; all were within 1 part in 10,000 of the exact ones.)
+
+What it says: bf16 by row and column on the tensor cores runs at about four-fifths of plain fp16. The wide kernel looks
+closer than it is: it already gets 75% of the fp32 cores' top speed, while this simple tensor-core shape gets only
+24% of theirs. A better tensor-core kernel (reading ahead, bigger tiles) would speed up fp16 and both bf16 tensor-core
+kernels alike and leave the fp32 way behind, toward the 8 times the cards' top speeds allow.
 
 ## Not here yet
 
