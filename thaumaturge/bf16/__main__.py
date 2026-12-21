@@ -46,7 +46,7 @@ def right(dev, quick: bool) -> bool:
     from .layer import Bf16Linear, reference, shifts
     g = torch.Generator(device="cpu").manual_seed(0)
     shapes = [(1, 2048, 2048), (7, 2048, 2048), (16, 3840, 1536), (17, 1024, 4096), (100, 1024, 4096),
-              (333, 3840, 1536)]
+              (333, 3840, 1536), (40, 3840, 15360)]
     if not quick:
         shapes.append((2048, 3840, 15360))
     ok = True
@@ -114,9 +114,10 @@ def fast(dev, quick: bool) -> None:
         return g.replay
 
     shapes = [(1, 4096, 4096), (4, 4096, 4096), (16, 4096, 4096), (17, 4096, 4096), (64, 4096, 4096),
-              (512, 4096, 4096), (2048, 4096, 4096), (1, 3840, 15360), (2048, 3840, 15360)]
+              (128, 4096, 4096), (256, 4096, 4096), (512, 4096, 4096), (2048, 4096, 4096), (1, 3840, 15360),
+              (64, 3840, 15360), (2048, 3840, 15360)]
     if quick:
-        shapes = shapes[:6]
+        shapes = shapes[:8]
     print("\nHow fast?  (ms for one layer, the middle of 20 runs)")
     print("  called from Python each time, as a plain PyTorch program does; and replayed from a CUDA graph, as an")
     print("  engine does, which takes away Python's own time per call (the last column: ours against fp16's, there)")
