@@ -43,7 +43,7 @@ def cubin(sm: str) -> Path:
 
 
 class Kernels:
-    """The two kernels, on one card."""
+    """The kernels, on one card."""
 
     def __init__(self, device):
         import torch
@@ -59,8 +59,10 @@ class Kernels:
             torch.empty(1, device=device)               # PyTorch's context made and current on this thread
             self.module = ctypes.c_void_p()
             self.ck(self.lib.cuModuleLoadData(ctypes.byref(self.module), ctypes.c_char_p(image)), "loading kernels")
-            self.linear = self.function("linear_bf16")
             self.shifts = self.function("shifts_rows")
+            self.few = self.function("linear_few")
+            self.finish = self.function("finish_few")
+            self.many = self.function("linear_many")
 
     def ck(self, r: int, what: str) -> None:
         if r:

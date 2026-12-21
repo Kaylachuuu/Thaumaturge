@@ -23,6 +23,7 @@ except ImportError:
     sys.exit(0)
 
 from thaumaturge.bf16 import Bf16Linear, convert, reference, shifts  # noqa: E402
+from thaumaturge.bf16.layer import weights  # noqa: E402
 from thaumaturge.bf16 import cuda as bcuda  # noqa: E402
 from thaumaturge.bitscryer import build  # noqa: E402
 
@@ -50,8 +51,10 @@ def main():
     x = (torch.randn(37, 96) * torch.exp2(torch.randint(-40, 41, (37, 1)).float())).bfloat16()
     w = (torch.randn(128, 96) * 0.02 * torch.exp2(torch.randint(-8, 9, (128, 1)).float())).bfloat16()
     b = torch.randn(128)
-    wt = w.t().contiguous()
-    y = reference(x, wt, shifts(x, 1), shifts(wt, 0), b)
+    w16, sw = weights(w.t().contiguous())
+    check(w16.dtype == torch.float16 and w16.abs().max() < 2 ** 15 and (w16.abs().amax(0) >= 2 ** 14).all(),
+          "weights kept as fp16, each column's largest in [2^14, 2^15)")
+    y = reference(x, w16, shifts(x, 1), sw, b)
     e, floor = errors(y, x, w, b)
     check(y.dtype == torch.bfloat16 and e <= floor * 1.01, f"reference as right as bf16 can be ({e:.2e} / {floor:.2e})")
     with warnings.catch_warnings():
@@ -67,8 +70,9 @@ def main():
     check(out.shape == (37, 2, 128) and out.dtype == torch.bfloat16, "any leading shape, bf16 out")
     check(len(ws) == 1 and "not on a card" in str(ws[0].message), "warns once, and why, when it can't use the card")
     check(torch.equal(out[:, 0], y), "the layer gives the reference's answer")
-    check(torch.equal(layer.weight, w), "weight reads as nn.Linear's")
-    check(layer.wt.numel() * 2 + layer.sw.numel() * 4 == w.numel() * 2 + 128 * 4, "memory: the weight + 4 bytes an output")
+    check(torch.equal(layer.weight, w), "weight reads back as nn.Linear's, exactly")
+    check(layer.w16.element_size() * layer.w16.numel() + layer.sw.numel() * 4 == w.numel() * 2 + 128 * 4,
+          "memory: the weight + 4 bytes an output")
     try:
         layer(x.float().requires_grad_(True)).float().sum().backward()
         check(False, "won't train")

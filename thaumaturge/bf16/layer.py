@@ -7,9 +7,11 @@
 It takes bf16 in and gives bf16 out, so a bf16 model's numbers keep bf16's range (to about 3 x 10^38) where fp16
 would overflow at 65,504. The weights take the same memory as before (16 bits each) plus 4 bytes per output.
 
-How: each row of the input and each column of the weights is moved by a power of two into fp16's range, which loses
-nothing (bf16's 8 bits of precision fit in fp16's 11), multiplied on the tensor cores with fp32 sums, and moved back.
-A number more than 2^28 times smaller than the largest in its row loses bits. See examples/bf16-on-volta.
+How: each column of the weights is moved by a power of two into fp16's range once, when the layer is made, and kept
+as fp16: that loses nothing (bf16's 8 bits of precision fit in fp16's 11). Each call moves each row of its input the
+same way, multiplies (fp32 sums), and moves the answers back. A number more than 2^28 times smaller than the largest
+in its row or column loses bits. See examples/bf16-on-volta. Up to 16 tokens go the way that reads the weights
+fastest (one token at a time, writing a reply); more go to the tensor cores.
 
 Only the layer's own multiply is done this way; everything else in the model (norms, attention, activations) is left
 to PyTorch. It is for running a model (inference): it can't train yet, and says so if asked to.
@@ -35,16 +37,24 @@ def shifts(x: torch.Tensor, dim: int) -> torch.Tensor:
     return (torch.clamp(bits.amax(dim) >> 7, min=1) - 127 - 14).to(torch.int32)
 
 
-def reference(x: torch.Tensor, wt: torch.Tensor, sx: torch.Tensor, sw: torch.Tensor,
+def move(a: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    """a * 2^-s in fp32, exact (two steps keep each factor inside fp32's normal numbers)."""
+    h = torch.div(-s, 2, rounding_mode="trunc")
+    return a.float() * torch.exp2(h.float()) * torch.exp2((-s - h).float())
+
+
+def weights(wt: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """bf16 weights turned on their side (K x N) -> (fp16 moved into range, each column's move): made once."""
+    sw = shifts(wt, 0)
+    return move(wt, sw[None, :]).half(), sw
+
+
+def reference(x: torch.Tensor, w16: torch.Tensor, sx: torch.Tensor, sw: torch.Tensor,
               bias: torch.Tensor | None) -> torch.Tensor:
-    """What the kernel works out, the same steps in PyTorch: x (M x K) and wt (K x N) bf16, moved into fp16's range
-    and rounded to fp16, multiplied with fp32 sums, moved back, bias added, rounded to bf16. Any device."""
-    def move(a, s):          # a * 2^-s, exact (two steps keep each factor inside fp32)
-        h = (-s) // 2
-        return a.float() * torch.exp2(h.float()) * torch.exp2((-s - h).float())
+    """What the kernels work out, the same steps in PyTorch: x (M x K) bf16 moved into fp16's range and rounded to
+    fp16, times the moved weights (K x N fp16) with fp32 sums, moved back, bias added, rounded to bf16. Any device."""
     a16 = move(x, sx[:, None]).half().float()
-    b16 = move(wt, sw[None, :]).half().float()
-    y = a16 @ b16
+    y = a16 @ w16.float()
     total = sx[:, None] + sw[None, :]
     h = total // 2
     y = y * torch.exp2(h.clamp(min=-126).float()) * torch.exp2((total - h).clamp(-126, 127).float())
@@ -55,8 +65,8 @@ def reference(x: torch.Tensor, wt: torch.Tensor, sx: torch.Tensor, sw: torch.Ten
 
 class _Forward(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x2, wt, sw, bias):
-        return _run(x2, wt, sw, bias)
+    def forward(ctx, x2, w16, sw, bias):
+        return _run(x2, w16, sw, bias)
 
     @staticmethod
     def backward(ctx, *grads):
@@ -72,20 +82,24 @@ def _warn(why: str) -> None:
         warnings.warn(f"Bf16Linear works this out with PyTorch, slowly: {why}", stacklevel=3)
 
 
-def fits(x2: torch.Tensor, wt: torch.Tensor) -> str:
-    """Why the kernel can't take these, or "" if it can."""
-    K, N = wt.shape
+FEW = 16                 # up to this many tokens: linear_few (as kernels.cu's FEW)
+SLICE = 64               # rows of K a linear_few block takes (as kernels.cu's SLICE)
+
+
+def fits(x2: torch.Tensor, w16: torch.Tensor) -> str:
+    """Why the kernels can't take these, or "" if they can."""
+    K, N = w16.shape
     if not x2.is_cuda:
         return "not on a card"
-    if K % 32 or N % 64:
-        return f"in_features {K} isn't a multiple of 32 or out_features {N} of 64"
-    if x2.data_ptr() % 16 or wt.data_ptr() % 16:
+    if K % 32 or N % 128:
+        return f"in_features {K} isn't a multiple of 32 or out_features {N} of 128"
+    if x2.data_ptr() % 16 or w16.data_ptr() % 16:
         return "the numbers don't start on a 16-byte boundary"
     return ""
 
 
-def _run(x2, wt, sw, bias):
-    why = fits(x2, wt)
+def _run(x2, w16, sw, bias):
+    why = fits(x2, w16)
     k = None
     if not why:
         try:
@@ -94,20 +108,31 @@ def _run(x2, wt, sw, bias):
             why = str(e)
     if k is None:
         _warn(why)
-        return reference(x2, wt, shifts(x2, 1), sw, bias)
+        return reference(x2, w16, shifts(x2, 1), sw, bias)
+    import ctypes
+    i32 = ctypes.c_int32
     M, K = x2.shape
-    N = wt.shape[1]
+    N = w16.shape[1]
     y = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
     if M == 0:
         return y
     sx = torch.empty(M, dtype=torch.int32, device=x2.device)
+    b = bias.data_ptr() if bias is not None else 0
     stream = torch.cuda.current_stream(x2.device).cuda_stream
-    i32 = __import__("ctypes").c_int32
     with torch.cuda.device(x2.device):
         k.launch(k.shifts, (M, 1, 1), (256, 1, 1), [x2.data_ptr(), sx.data_ptr(), i32(M), i32(K)], stream)
-        k.launch(k.linear, (N // 64, (M + 63) // 64, 1), (128, 1, 1),
-                 [x2.data_ptr(), wt.data_ptr(), sx.data_ptr(), sw.data_ptr(), bias.data_ptr() if bias is not None
-                  else 0, y.data_ptr(), i32(M), i32(N), i32(K)], stream)
+        if M <= FEW:
+            slices = (K + SLICE - 1) // SLICE
+            part = torch.empty((slices, M, N), dtype=torch.float32, device=x2.device)
+            k.launch(k.few, ((N + 1023) // 1024, slices, 1), (256, 1, 1),
+                     [x2.data_ptr(), w16.data_ptr(), sx.data_ptr(), part.data_ptr(), i32(M), i32(N), i32(K)], stream)
+            k.launch(k.finish, ((M * N + 255) // 256, 1, 1), (256, 1, 1),
+                     [part.data_ptr(), i32(slices), sx.data_ptr(), sw.data_ptr(), b, y.data_ptr(), i32(M), i32(N)],
+                     stream)
+        else:
+            k.launch(k.many, (N // 128, (M + 127) // 128, 1), (256, 1, 1),
+                     [x2.data_ptr(), w16.data_ptr(), sx.data_ptr(), sw.data_ptr(), b, y.data_ptr(), i32(M), i32(N),
+                      i32(K)], stream)
     return y
 
 
@@ -118,8 +143,9 @@ class Bf16Linear(nn.Module):
         super().__init__()
         w = weight.detach().to(torch.bfloat16)
         self.out_features, self.in_features = w.shape
-        self.register_buffer("wt", w.t().contiguous())                 # K x N, made once
-        self.register_buffer("sw", shifts(self.wt, 0))                  # each column's move, made once
+        w16, sw = weights(w.t().contiguous())
+        self.register_buffer("w16", w16)                                # K x N fp16, moved, made once
+        self.register_buffer("sw", sw)                                  # each column's move
         self.register_buffer("bias", None if bias is None else bias.detach().float().contiguous())
 
     @classmethod
@@ -128,13 +154,13 @@ class Bf16Linear(nn.Module):
 
     @property
     def weight(self) -> torch.Tensor:
-        """The weight as nn.Linear holds it (out x in), a view of the one kept: for reading, not changing."""
-        return self.wt.t()
+        """The weight as nn.Linear held it (out x in, bf16), worked back out of the one kept: a copy, for reading."""
+        return move(self.w16, -self.sw[None, :]).to(torch.bfloat16).t()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         lead = x.shape[:-1]
         x2 = x.to(torch.bfloat16).reshape(-1, self.in_features).contiguous()
-        y = _Forward.apply(x2, self.wt, self.sw, self.bias)
+        y = _Forward.apply(x2, self.w16, self.sw, self.bias)
         return y.reshape(*lead, self.out_features)
 
     def extra_repr(self) -> str:

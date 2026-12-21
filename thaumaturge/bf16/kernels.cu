@@ -5,11 +5,23 @@
 // the input and each column of the weights gets its own move; the tensor cores multiply in fp16 and add in fp32, and
 // each answer is moved back once, at the end.
 //
+// The weights are moved once, when the layer is made, and kept that way: fp16, already in fp16's range, which is
+// exact and takes the same 16 bits as bf16. So a call only moves its input, and the weights go to the tensor cores
+// as they are.
+//
 // For a layer, y = x W^T + bias:
 //   x   M x K bf16, row-major (M tokens, any number of them)
-//   Wt  K x N bf16, row-major: the weight turned on its side once, when the layer is made
+//   W   K x N fp16, row-major: the weight turned on its side and moved, column n by 2^-sw[n], once
 //   y   M x N bf16 (rounded to nearest, ties to even), the bias (fp32, or none) added before rounding
-// K must be a multiple of 32 and N of 64; the layer works anything else out the slow way.
+// K must be a multiple of 32 and N of 128; the layer works anything else out the slow way.
+//
+// Two ways, picked by the number of tokens:
+//   linear_few + finish_few   a few tokens (writing a reply, one token at a time): reading the weights is all the
+//                             work, so it's spread over the whole card, each block a slice of K, summed in fp32; the
+//                             slices' sums are added in a fixed order afterwards, so a call gives the same answer
+//                             bit for bit every time.
+//   linear_many               many tokens: the tensor cores, 128 x 128 of y per block, reading the next step of K
+//                             from memory while the tensor cores work on this one.
 
 #include <cuda_fp16.h>
 #include <mma.h>
@@ -17,9 +29,6 @@ using namespace nvcuda;
 
 typedef unsigned short bf16;
 
-#define BM 64
-#define BN 64
-#define BK 32
 #define PAD 8
 
 __device__ __forceinline__ float bf16_to_f32(unsigned int b) { return __uint_as_float(b << 16); }
@@ -79,79 +88,151 @@ __device__ __forceinline__ void put_moved(half* dst, const uint4& p, const uint4
     ((uint4*)dst)[1] = ((uint4*)h)[1];
 }
 
-// 128 threads; a 64 x 64 piece of y per block, grid (N / 64, ceil(M / 64)).
-extern "C" __global__ void linear_bf16(const bf16* X, const bf16* Wt, const int* sx, const int* sw, const float* bias,
-                                       bf16* Y, int M, int N, int K)
+// Move factors 2^-s as two halves, each inside fp32's normal numbers (s runs from -113 to 140).
+__device__ __forceinline__ void down(int s, float& f1, float& f2) { f1 = pow2(-s / 2); f2 = pow2(-s - (-s / 2)); }
+
+// The answer moved back by 2^sum (sum runs from -280 to 226): two halves again. Below 2^-252 fp32 holds 0 anyway.
+__device__ __forceinline__ float back(float v, int sum)
 {
-    __shared__ __align__(32) half As[BM][BK + PAD];
-    __shared__ __align__(32) half Bs[BK][BN + PAD];
-    __shared__ __align__(32) float Cs[4][16 * 16];
-    __shared__ int sws[BN], sxs[BM];
-    __shared__ float down1[BN], down2[BN];
-    int t = threadIdx.x, warp = t / 32, lane = t % 32;
-    int wr = warp / 2, wc = warp % 2;
-    int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
-    if (t < BN) {
-        int v = sw[n0 + t];
-        sws[t] = v;
-        down1[t] = pow2(-v / 2);
-        down2[t] = pow2(-v - (-v / 2));
-    } else if (t - BN < BM) {
-        int r = t - BN;
-        sxs[r] = m0 + r < M ? sx[m0 + r] : 0;
+    int e1 = sum / 2, e2 = sum - e1;
+    return v * pow2(max(e1, -126)) * pow2(min(max(e2, -126), 127));
+}
+
+// ------------------------------------------------------------------------------------------------------ a few tokens
+#define FEW 16            // the most tokens linear_few takes
+#define SLICE 64          // rows of K per block
+
+// grid (N / 1024, ceil(K / SLICE)), 256 threads, each thread 4 columns of y for every token, over one slice of K.
+// part[slice][m][n]: that slice's sum, still moved.
+extern "C" __global__ void linear_few(const bf16* X, const half* W, const int* sx, float* part, int M, int N, int K)
+{
+    __shared__ float xs[FEW][SLICE];
+    int t = threadIdx.x, k0 = blockIdx.y * SLICE, n = blockIdx.x * 1024 + t * 4;
+    for (int i = t; i < FEW * SLICE; i += 256) {
+        int m = i / SLICE, kk = i % SLICE;
+        float v = 0.0f;
+        if (m < M && k0 + kk < K) {
+            float f1, f2;
+            down(sx[m], f1, f2);
+            v = bf16_to_f32(X[(size_t)m * K + k0 + kk]) * f1 * f2;
+        }
+        xs[m][kk] = v;
     }
     __syncthreads();
-    int ar = t / 2, ac = (t % 2) * 16;                      // the row (and half of it) of x this thread reads
-    bool in = m0 + ar < M;
-    float a1 = pow2(-sxs[ar] / 2), a2 = pow2(-sxs[ar] - (-sxs[ar] / 2));
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+    if (n >= N) return;
+    float acc[FEW][4];
     #pragma unroll
-    for (int i = 0; i < 2; i++)
+    for (int m = 0; m < FEW; m++)
+        #pragma unroll
+        for (int c = 0; c < 4; c++) acc[m][c] = 0.0f;
+    int kend = min(SLICE, K - k0);
+    #pragma unroll 8
+    for (int kk = 0; kk < kend; kk++) {
+        uint2 raw = *(const uint2*)(W + (size_t)(k0 + kk) * N + n);
+        float2 w01 = __half22float2(*(half2*)&raw.x), w23 = __half22float2(*(half2*)&raw.y);
+        #pragma unroll
+        for (int m = 0; m < FEW; m++) {
+            if (m < M) {
+                float x = xs[m][kk];
+                acc[m][0] = fmaf(x, w01.x, acc[m][0]);
+                acc[m][1] = fmaf(x, w01.y, acc[m][1]);
+                acc[m][2] = fmaf(x, w23.x, acc[m][2]);
+                acc[m][3] = fmaf(x, w23.y, acc[m][3]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < FEW; m++)
+        if (m < M)
+            *(float4*)(part + ((size_t)blockIdx.y * M + m) * N + n) = make_float4(acc[m][0], acc[m][1], acc[m][2], acc[m][3]);
+}
+
+// One thread per answer: the slices' sums added in order, moved back, the bias, rounded to bf16.
+extern "C" __global__ void finish_few(const float* part, int slices, const int* sx, const int* sw, const float* bias,
+                                      bf16* Y, int M, int N)
+{
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)M * N) return;
+    int m = i / N, n = i % N;
+    float v = 0.0f;
+    for (int s = 0; s < slices; s++) v += part[((size_t)s * M + m) * N + n];
+    v = back(v, sx[m] + sw[n]);
+    if (bias) v += bias[n];
+    Y[i] = f32_to_bf16(v);
+}
+
+// ----------------------------------------------------------------------------------------------------- many tokens
+#define TM 128
+#define TN 128
+#define TK 32
+
+// 256 threads (8 warps, 2 down x 4 across, each 64 x 32 of y); grid (N / 128, ceil(M / 128)).
+extern "C" __global__ void __launch_bounds__(256) linear_many(const bf16* X, const half* W, const int* sx,
+                                                              const int* sw, const float* bias, bf16* Y,
+                                                              int M, int N, int K)
+{
+    __shared__ __align__(32) half As[TM][TK + PAD];
+    __shared__ __align__(32) half Bs[TK][TN + PAD];
+    __shared__ __align__(32) float Cs[8][16 * 16];
+    __shared__ int sxs[TM], sws[TN];
+    int t = threadIdx.x, warp = t / 32, lane = t % 32;
+    int wr = warp / 4, wc = warp % 4;
+    int m0 = blockIdx.y * TM, n0 = blockIdx.x * TN;
+    if (t < TM) sxs[t] = m0 + t < M ? sx[m0 + t] : 0;
+    else sws[t - TM] = sw[n0 + t - TM];
+    __syncthreads();
+    int ar = t / 2, ac = (t % 2) * 16;                       // this thread's 16 of x: a row, half of the step
+    int br = t / 8, bc = (t % 8) * 16;                       // and 16 of W: a row of the step, 16 columns
+    bool in = m0 + ar < M;
+    float a1, a2;
+    down(sxs[ar], a1, a2);
+    const bf16* xp = X + (size_t)(m0 + ar) * K + ac;
+    const half* wp = W + (size_t)br * N + n0 + bc;
+    uint4 xa = make_uint4(0, 0, 0, 0), xb = xa, wa, wb;
+    if (in) { xa = ((const uint4*)xp)[0]; xb = ((const uint4*)xp)[1]; }
+    wa = ((const uint4*)wp)[0];
+    wb = ((const uint4*)wp)[1];
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; i++)
         #pragma unroll
         for (int j = 0; j < 2; j++) wmma::fill_fragment(acc[i][j], 0.0f);
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        {
-            uint4 p = make_uint4(0, 0, 0, 0), q = p;            // rows past the last token: zeros
-            if (in) {
-                const uint4* src = (const uint4*)(X + (size_t)(m0 + ar) * K + k0 + ac);
-                p = src[0];
-                q = src[1];
-            }
-            put_moved(&As[ar][ac], p, q, &a1, &a2, 0);
-        }
-        {
-            int r = lane, c = warp * 16;
-            const uint4* src = (const uint4*)(Wt + (size_t)(k0 + r) * N + n0 + c);
-            put_moved(&Bs[r][c], src[0], src[1], &down1[c], &down2[c], 1);
-        }
+    for (int k0 = 0; k0 < K; k0 += TK) {
+        put_moved(&As[ar][ac], xa, xb, &a1, &a2, 0);
+        ((uint4*)&Bs[br][bc])[0] = wa;
+        ((uint4*)&Bs[br][bc])[1] = wb;
         __syncthreads();
+        if (k0 + TK < K) {                                    // the next step, on its way while this one is worked
+            if (in) { xa = ((const uint4*)(xp + k0 + TK))[0]; xb = ((const uint4*)(xp + k0 + TK))[1]; }
+            const half* np = wp + (size_t)(k0 + TK) * N;
+            wa = ((const uint4*)np)[0];
+            wb = ((const uint4*)np)[1];
+        }
         #pragma unroll
-        for (int kk = 0; kk < BK; kk += 16) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a[2];
+        for (int kk = 0; kk < TK; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a[4];
             wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> b[2];
             #pragma unroll
-            for (int i = 0; i < 2; i++) wmma::load_matrix_sync(a[i], &As[wr * 32 + i * 16][kk], BK + PAD);
+            for (int i = 0; i < 4; i++) wmma::load_matrix_sync(a[i], &As[wr * 64 + i * 16][kk], TK + PAD);
             #pragma unroll
-            for (int j = 0; j < 2; j++) wmma::load_matrix_sync(b[j], &Bs[kk][wc * 32 + j * 16], BN + PAD);
+            for (int j = 0; j < 2; j++) wmma::load_matrix_sync(b[j], &Bs[kk][wc * 32 + j * 16], TN + PAD);
             #pragma unroll
-            for (int i = 0; i < 2; i++)
+            for (int i = 0; i < 4; i++)
                 #pragma unroll
                 for (int j = 0; j < 2; j++) wmma::mma_sync(acc[i][j], a[i], b[j], acc[i][j]);
         }
         __syncthreads();
     }
-    // moved back once (in two halves, each inside fp32's normal numbers), the bias added, rounded to bf16
     #pragma unroll
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < 4; i++)
     #pragma unroll
     for (int j = 0; j < 2; j++) {
         wmma::store_matrix_sync(Cs[warp], acc[i][j], 16, wmma::mem_row_major);
         __syncwarp();
         for (int e = lane; e < 256; e += 32) {
-            int r = wr * 32 + i * 16 + e / 16, c = wc * 32 + j * 16 + e % 16;
+            int r = wr * 64 + i * 16 + e / 16, c = wc * 32 + j * 16 + e % 16;
             if (m0 + r >= M) continue;
-            int sum = sxs[r] + sws[c], e1 = sum / 2, e2 = sum - e1;
-            float v = Cs[warp][e] * pow2(max(e1, -126)) * pow2(min(max(e2, -126), 127));
+            float v = back(Cs[warp][e], sxs[r] + sws[c]);
             if (bias) v += bias[n0 + c];
             Y[(size_t)(m0 + r) * N + n0 + c] = f32_to_bf16(v);
         }
