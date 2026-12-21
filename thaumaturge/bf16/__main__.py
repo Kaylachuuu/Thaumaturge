@@ -100,12 +100,28 @@ def fast(dev, quick: bool) -> None:
             ts.append(a.elapsed_time(b))
         return sorted(ts)[n // 2]
 
+    def graphed(fn):
+        """fn captured once in a CUDA graph (as an engine runs a model): what's left is the card's own time."""
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(3):
+                fn()
+        torch.cuda.current_stream().wait_stream(side)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            fn()
+        return g.replay
+
     shapes = [(1, 4096, 4096), (4, 4096, 4096), (16, 4096, 4096), (17, 4096, 4096), (64, 4096, 4096),
               (512, 4096, 4096), (2048, 4096, 4096), (1, 3840, 15360), (2048, 3840, 15360)]
     if quick:
         shapes = shapes[:6]
-    print("\nHow fast?  (ms for one layer, the middle of 20 runs; x = how many times Bf16Linear's time)")
-    print(f"  {'tokens x in x out':>22} {'Bf16Linear':>11} {'PyTorch bf16':>15} {'PyTorch fp16':>15} {'PyTorch fp32':>15}")
+    print("\nHow fast?  (ms for one layer, the middle of 20 runs)")
+    print("  called from Python each time, as a plain PyTorch program does; and replayed from a CUDA graph, as an")
+    print("  engine does, which takes away Python's own time per call (the last column: ours against fp16's, there)")
+    print(f"  {'tokens x in x out':>22} {'Bf16Linear':>11} {'PT bf16':>9} {'PT fp16':>9} {'PT fp32':>9}   "
+          f"{'graph: ours':>12} {'fp16':>7} {'ours/fp16':>10}")
     for M, K, N in shapes:
         x = torch.randn(M, K, device=dev).to(torch.bfloat16)
         w = (torch.randn(N, K, device=dev) * 0.02).to(torch.bfloat16)
@@ -116,13 +132,17 @@ def fast(dev, quick: bool) -> None:
             for dt in (torch.bfloat16, torch.float16, torch.float32):
                 xx, ww = x.to(dt), w.to(dt)
                 try:
-                    t = time(lambda: F.linear(xx, ww))
-                    cols.append(f"{t:7.3f} ({t / ours:4.1f}x)")
+                    cols.append(f"{time(lambda: F.linear(xx, ww)):9.3f}")
                 except RuntimeError as e:
-                    cols.append(f"{'refused':>15}")
+                    cols.append(f"{'refused':>9}")
                     print(f"    PyTorch {dt}: {str(e).splitlines()[0][:100]}")
                 del xx, ww
-        print(f"  {f'{M} x {K} x {N}':>22} {ours:11.3f} " + " ".join(f"{c:>15}" for c in cols))
+            x16, w16 = x.half(), w.half()
+            g_ours = time(graphed(lambda: layer(x)))
+            g_16 = time(graphed(lambda: F.linear(x16, w16)))
+            del x16, w16
+        print(f"  {f'{M} x {K} x {N}':>22} {ours:11.3f} " + " ".join(cols) +
+              f"   {g_ours:12.3f} {g_16:7.3f} {g_ours / g_16:9.1f}x")
         del x, w, layer
         torch.cuda.empty_cache()
 
