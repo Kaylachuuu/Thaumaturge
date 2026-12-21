@@ -21,7 +21,9 @@
 //                             slices' sums are added in a fixed order afterwards, so a call gives the same answer
 //                             bit for bit every time.
 //   linear_many               many tokens: the tensor cores, 128 x 128 of y per block, reading the next step of K
-//                             from memory while the tensor cores work on this one.
+//                             from memory while the tensor cores work on this one. When that makes too few blocks
+//                             to fill the card (17 to a few hundred tokens), K is split among more blocks too, and
+//                             finish_few adds their sums in a fixed order, as for a few tokens.
 
 #include <cuda_fp16.h>
 #include <mma.h>
@@ -166,10 +168,12 @@ extern "C" __global__ void finish_few(const float* part, int slices, const int* 
 #define TN 128
 #define TK 32
 
-// 256 threads (8 warps, 2 down x 4 across, each 64 x 32 of y); grid (N / 128, ceil(M / 128)).
+// 256 threads (8 warps, 2 down x 4 across, each 64 x 32 of y); grid (N / 128, ceil(M / 128), splits).
+// Block z takes rows [z * kper, (z + 1) * kper) of K. With one split it writes y; with more, part[z][m][n] (its sum,
+// still moved) for finish_few.
 extern "C" __global__ void __launch_bounds__(256) linear_many(const bf16* X, const half* W, const int* sx,
                                                               const int* sw, const float* bias, bf16* Y,
-                                                              int M, int N, int K)
+                                                              float* part, int M, int N, int K, int kper)
 {
     __shared__ __align__(32) half As[TM][TK + PAD];
     __shared__ __align__(32) half Bs[TK][TN + PAD];
@@ -186,8 +190,9 @@ extern "C" __global__ void __launch_bounds__(256) linear_many(const bf16* X, con
     bool in = m0 + ar < M;
     float a1, a2;
     down(sxs[ar], a1, a2);
-    const bf16* xp = X + (size_t)(m0 + ar) * K + ac;
-    const half* wp = W + (size_t)br * N + n0 + bc;
+    int kb = blockIdx.z * kper, ke = min(K, kb + kper);
+    const bf16* xp = X + (size_t)(m0 + ar) * K + kb + ac;
+    const half* wp = W + (size_t)(kb + br) * N + n0 + bc;
     uint4 xa = make_uint4(0, 0, 0, 0), xb = xa, wa, wb;
     if (in) { xa = ((const uint4*)xp)[0]; xb = ((const uint4*)xp)[1]; }
     wa = ((const uint4*)wp)[0];
@@ -197,12 +202,12 @@ extern "C" __global__ void __launch_bounds__(256) linear_many(const bf16* X, con
     for (int i = 0; i < 4; i++)
         #pragma unroll
         for (int j = 0; j < 2; j++) wmma::fill_fragment(acc[i][j], 0.0f);
-    for (int k0 = 0; k0 < K; k0 += TK) {
+    for (int k0 = 0; kb + k0 < ke; k0 += TK) {
         put_moved(&As[ar][ac], xa, xb, &a1, &a2, 0);
         ((uint4*)&Bs[br][bc])[0] = wa;
         ((uint4*)&Bs[br][bc])[1] = wb;
         __syncthreads();
-        if (k0 + TK < K) {                                    // the next step, on its way while this one is worked
+        if (kb + k0 + TK < ke) {                              // the next step, on its way while this one is worked
             if (in) { xa = ((const uint4*)(xp + k0 + TK))[0]; xb = ((const uint4*)(xp + k0 + TK))[1]; }
             const half* np = wp + (size_t)(k0 + TK) * N;
             wa = ((const uint4*)np)[0];
@@ -232,6 +237,10 @@ extern "C" __global__ void __launch_bounds__(256) linear_many(const bf16* X, con
         for (int e = lane; e < 256; e += 32) {
             int r = wr * 64 + i * 16 + e / 16, c = wc * 32 + j * 16 + e % 16;
             if (m0 + r >= M) continue;
+            if (gridDim.z > 1) {
+                part[((size_t)blockIdx.z * M + m0 + r) * N + n0 + c] = Cs[warp][e];
+                continue;
+            }
             float v = back(Cs[warp][e], sxs[r] + sws[c]);
             if (bias) v += bias[n0 + c];
             Y[(size_t)(m0 + r) * N + n0 + c] = f32_to_bf16(v);

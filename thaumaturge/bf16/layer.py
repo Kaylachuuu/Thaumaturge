@@ -84,6 +84,16 @@ def _warn(why: str) -> None:
 
 FEW = 16                 # up to this many tokens: linear_few (as kernels.cu's FEW)
 SLICE = 64               # rows of K a linear_few block takes (as kernels.cu's SLICE)
+FILL = 160               # linear_many: at least this many blocks (two for each of a V100's 80 SMs), splitting K
+
+
+def splits(M: int, N: int, K: int) -> tuple[int, int]:
+    """For linear_many: (how many pieces K is split into, rows of K in each), so the card is filled."""
+    tiles = (N // 128) * ((M + 127) // 128)
+    want = max(1, min(-(-FILL // tiles), K // 128))         # no piece shorter than 128 rows of K
+    kper = -(-K // want)
+    kper = -(-kper // 32) * 32
+    return -(-K // kper), kper
 
 
 def fits(x2: torch.Tensor, w16: torch.Tensor) -> str:
@@ -130,9 +140,15 @@ def _run(x2, w16, sw, bias):
                      [part.data_ptr(), i32(slices), sx.data_ptr(), sw.data_ptr(), b, y.data_ptr(), i32(M), i32(N)],
                      stream)
         else:
-            k.launch(k.many, (N // 128, (M + 127) // 128, 1), (256, 1, 1),
-                     [x2.data_ptr(), w16.data_ptr(), sx.data_ptr(), sw.data_ptr(), b, y.data_ptr(), i32(M), i32(N),
-                      i32(K)], stream)
+            n_split, kper = splits(M, N, K)
+            part = torch.empty((n_split, M, N), dtype=torch.float32, device=x2.device) if n_split > 1 else None
+            k.launch(k.many, (N // 128, (M + 127) // 128, n_split), (256, 1, 1),
+                     [x2.data_ptr(), w16.data_ptr(), sx.data_ptr(), sw.data_ptr(), b, y.data_ptr(),
+                      part.data_ptr() if part is not None else 0, i32(M), i32(N), i32(K), i32(kper)], stream)
+            if part is not None:
+                k.launch(k.finish, ((M * N + 255) // 256, 1, 1), (256, 1, 1),
+                         [part.data_ptr(), i32(n_split), sx.data_ptr(), sw.data_ptr(), b, y.data_ptr(), i32(M),
+                          i32(N)], stream)
     return y
 
 
