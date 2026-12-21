@@ -160,7 +160,10 @@ class Bf16Linear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         lead = x.shape[:-1]
         x2 = x.to(torch.bfloat16).reshape(-1, self.in_features).contiguous()
-        y = _Forward.apply(x2, self.w16, self.sw, self.bias)
+        if torch.is_grad_enabled() and x.requires_grad:
+            y = _Forward.apply(x2, self.w16, self.sw, self.bias)          # only to say it can't train
+        else:
+            y = _run(x2, self.w16, self.sw, self.bias)
         return y.reshape(*lead, self.out_features)
 
     def extra_repr(self) -> str:
