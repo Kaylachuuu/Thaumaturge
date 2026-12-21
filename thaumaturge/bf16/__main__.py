@@ -3,7 +3,8 @@
 On one card (one BitScryer's rules allow, with tensor cores): is Bf16Linear right, and how fast is it?
 
 Right: for several shapes, its answers against the exact ones (worked out in fp64), against the same steps done by
-PyTorch (`reference`), and against the best bf16 can hold (the exact answer rounded to bf16). The inputs include
+PyTorch (`reference`), and against the best bf16 can hold (the exact answer rounded to bf16); and the same answer,
+bit for bit, when asked twice. Up to 16 tokens and from 17 on go different ways, so both are checked. The inputs include
 rows 2^30 apart in size, which fp16 can't hold, so PyTorch's fp16 layer is shown failing on the same numbers.
 
 Fast: the time of one layer, against PyTorch's own ways on this card: bf16 (which the V100 can only do slowly),
@@ -44,7 +45,8 @@ def right(dev, quick: bool) -> bool:
     import torch
     from .layer import Bf16Linear, reference, shifts
     g = torch.Generator(device="cpu").manual_seed(0)
-    shapes = [(1, 2048, 2048), (7, 2048, 2048), (100, 1024, 4096), (333, 3840, 1536)]
+    shapes = [(1, 2048, 2048), (7, 2048, 2048), (16, 3840, 1536), (17, 1024, 4096), (100, 1024, 4096),
+              (333, 3840, 1536)]
     if not quick:
         shapes.append((2048, 3840, 15360))
     ok = True
@@ -63,7 +65,8 @@ def right(dev, quick: bool) -> bool:
             xd = x.to(dev)
             with torch.no_grad():
                 y = layer(xd)
-                same = reference(xd, layer.wt, shifts(xd, 1), layer.sw, layer.bias)
+                same = reference(xd, layer.w16, shifts(xd, 1), layer.sw, layer.bias)
+                again = layer(xd)
                 y16 = torch.nn.functional.linear(xd.half(), w.to(dev).half(), b.to(dev).half())
             exact = x.double() @ w.double().t() + b.double()
             bound = x.double().abs() @ w.double().abs().t() + b.double().abs()
@@ -71,7 +74,7 @@ def right(dev, quick: bool) -> bool:
             floor, _ = bound_error(exact.to(torch.bfloat16), exact, bound)
             vs = (y.float() - same.float()).abs().max().item() / max(same.float().abs().max().item(), 1e-30)
             _, bad16 = bound_error(y16.cpu(), exact, bound)
-            good = bad == 0 and e <= 2 * floor + 1e-6
+            good = bad == 0 and e <= 2 * floor + 1e-6 and torch.equal(y, again)
             ok = ok and good
             print(f"  {f'{M} x {K} x {N}':>22} {kind:>9} {e:11.1e} {floor:11.1e} {vs:14.1e} {bad16:15.0%}"
                   f"{'' if good else '   <- WRONG'}")
@@ -97,9 +100,10 @@ def fast(dev, quick: bool) -> None:
             ts.append(a.elapsed_time(b))
         return sorted(ts)[n // 2]
 
-    shapes = [(1, 4096, 4096), (16, 4096, 4096), (512, 4096, 4096), (2048, 4096, 4096), (2048, 3840, 15360)]
+    shapes = [(1, 4096, 4096), (4, 4096, 4096), (16, 4096, 4096), (17, 4096, 4096), (64, 4096, 4096),
+              (512, 4096, 4096), (2048, 4096, 4096), (1, 3840, 15360), (2048, 3840, 15360)]
     if quick:
-        shapes = shapes[:3]
+        shapes = shapes[:6]
     print("\nHow fast?  (ms for one layer, the middle of 20 runs; x = how many times Bf16Linear's time)")
     print(f"  {'tokens x in x out':>22} {'Bf16Linear':>11} {'PyTorch bf16':>15} {'PyTorch fp16':>15} {'PyTorch fp32':>15}")
     for M, K, N in shapes:
