@@ -55,10 +55,19 @@ while a lock file is held or a service is running). See [examples/bitscryer.json
 four ways, each checked against the exact answer and timed. `bitscryer --report FOLDER` runs a project once and
 prints its numbers.
 
+### bf16 layers for PyTorch
+
+`thaumaturge.bf16.Bf16Linear` is a linear layer that keeps bf16 weights and does its sums on a V100's fp16 tensor
+cores, built on the example above (each row and column moved into fp16's range by a power of two). `convert(model)`
+swaps every `nn.Linear` in a model for one. For running models only so far (no training); the rest of the model is
+left to PyTorch. `python3 -m thaumaturge.bf16 --check --card N` checks it on a card and times it against PyTorch's
+own bf16, fp16 and fp32. Needs PyTorch and the CUDA toolkit (it builds its kernels with BitScryer's build).
+
 ### Tests
 
 ```
 python3 tests/test_bitscryer.py
+python3 tests/test_bf16.py
 ```
 
 No card needed. With the CUDA toolkit installed it also builds every lesson.
